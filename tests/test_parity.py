@@ -197,6 +197,142 @@ console.log(JSON.stringify({{ rtl: results, ltr: engResults }}));
         for idx, res in enumerate(out["ltr"]):
             self.assertEqual(res, "ltr", f"English example {idx + 1} failed to detect as LTR")
 
+    def test_client_safety_and_performance_parity(self):
+        """Verifies security, proxy preservation, deduplication, and observer optimizations in Python and JS."""
+        from antigravity_rtl.constants import PROXY_VERSION_DLL_SHA256
+        from antigravity_rtl.core.injector import CodeInjector
+
+        py_injection = CodeInjector.get_client_injection("MOCK_CSS")
+        with open(self.patcher_js_path, "r", encoding="utf-8") as f:
+            js_code = f.read()
+
+        start_marker = "/* __ANTIGRAVITY_RTL_INJECTED__ */"
+        idx_start = js_code.find(start_marker)
+        idx_end = js_code.find("const patchedPreload = preloadCode", idx_start)
+        js_injection = js_code[idx_start:idx_end]
+
+        required_tokens = [
+            PROXY_VERSION_DLL_SHA256,
+            "verifyDllSha256",
+            "deepMerge",
+            "escapeHtmlAttr",
+            "fontAvailabilityCache",
+            "window.__ag_rtl_initialized__",
+            "window.__ag_rtl_apply__",
+            "window.__ag_rtl_observer__",
+            "load_notify",
+            "chunk[1] === 0xFF",
+            "toastHideTimer",
+            "scheduleProxyWrite",
+            "backupProxyConfigOnce",
+            "preservedProxy",
+            "maybeEligible",
+            "findAppearanceMountTarget",
+            "data-ag-mount",
+            "webkitAppRegion",
+        ]
+        for token in required_tokens:
+            self.assertIn(token, py_injection, f"'{token}' missing in Python CodeInjector")
+            self.assertIn(token, js_injection, f"'{token}' missing in patcher.js client payload")
+
+        forbidden_tokens = [
+            "attributes: true",
+            "document.addEventListener('keyup'",
+            "electron_1.webFrame.insertCSS(rtlCSS)",
+        ]
+        for token in forbidden_tokens:
+            self.assertNotIn(token, py_injection, f"Deprecated/harmful '{token}' still present in Python CodeInjector")
+            self.assertNotIn(token, js_injection, f"Deprecated/harmful '{token}' still present in patcher.js")
+
+        # initAll must not overwrite/disable CLI-installed Proxy Shield on startup
+        for label, payload in (("python", py_injection), ("js", js_injection)):
+            init_idx = payload.find("function initAll()")
+            self.assertNotEqual(init_idx, -1, f"initAll missing in {label}")
+            init_body = payload[init_idx:payload.find("window.__ag_rtl_apply__", init_idx)]
+            self.assertNotIn("syncProxyConfigToFile", init_body, f"initAll must not call syncProxyConfigToFile in {label}")
+
+    def test_js_helpers_runtime_behavior(self):
+        """Runs extracted escapeHtmlAttr and deepMerge helpers in Node.js to verify behavior."""
+        import json
+        import subprocess
+
+        with open(self.patcher_js_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        start = code.find("function escapeHtmlAttr(val) {")
+        end = code.find("const STORAGE_KEY =", start)
+        self.assertNotEqual(start, -1)
+        self.assertNotEqual(end, -1)
+        helpers = code[start:end]
+
+        runner = f"""
+{helpers}
+const escaped = escapeHtmlAttr('a"b\\'c<d>&e');
+const merged = deepMerge(
+    {{ updates: {{ enabled: false, mirrors: [] }}, proxy_rules: {{ dns_mode: 'direct', allowed_ports: [80, 443] }} }},
+    {{ proxy_rules: {{ dns_mode: 'proxy' }} }}
+);
+console.log(JSON.stringify({{ escaped, merged }}));
+"""
+        proc = subprocess.run(["node", "-e", runner], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout.strip())
+        self.assertEqual(data["escaped"], "a&quot;b&#39;c&lt;d&gt;&amp;e")
+        self.assertEqual(data["merged"]["proxy_rules"]["dns_mode"], "proxy")
+        self.assertEqual(data["merged"]["proxy_rules"]["allowed_ports"], [80, 443])
+        self.assertEqual(data["merged"]["updates"]["enabled"], False)
+
+    def test_js_cli_rejects_unknown_flag_and_safe_pkill(self):
+        """Verifies patcher.js rejects unknown flags and avoids pkill -f."""
+        import subprocess
+
+        with open(self.patcher_js_path, "r", encoding="utf-8") as f:
+            js_code = f.read()
+        self.assertNotIn("pkill -f -i antigravity", js_code)
+        self.assertIn("pkill -x -i antigravity", js_code)
+
+        proc = subprocess.run(
+            ["node", self.patcher_js_path, "--definitely-invalid-flag"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("Unknown argument", proc.stdout + proc.stderr)
+
+    def test_appearance_mount_target_v243_header(self):
+        """Verifies findAppearanceMountTarget mounts before top-right actions when legacy title-menu-bar is absent."""
+        import json
+        import subprocess
+
+        with open(self.patcher_js_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        start = code.find("function findAppearanceMountTarget() {")
+        end = code.find("function initAppearanceMenu() {", start)
+        self.assertNotEqual(start, -1)
+        self.assertNotEqual(end, -1)
+        fn_code = code[start:end]
+
+        runner = f"""
+global.window = {{ innerWidth: 1920 }};
+const headerRight = {{ name: 'headerRight' }};
+const moreBtn = {{ id: 'more', parentElement: headerRight, getAttribute: (k) => k === 'aria-label' ? 'More actions' : '', closest: () => null, getBoundingClientRect: () => ({{ top: 8, left: 1680, width: 28, height: 28 }}) }};
+const closeBtn = {{ id: 'close', parentElement: headerRight, getAttribute: (k) => k === 'aria-label' ? 'Close' : '', closest: () => null, getBoundingClientRect: () => ({{ top: 8, left: 1880, width: 28, height: 28 }}) }};
+const sidebarBtn = {{ id: 'side', parentElement: {{ name: 'left' }}, getAttribute: () => '', closest: () => null, getBoundingClientRect: () => ({{ top: 8, left: 80, width: 28, height: 28 }}) }};
+global.document = {{
+    querySelector: () => null,
+    querySelectorAll: (sel) => sel === 'button' ? [sidebarBtn, closeBtn, moreBtn] : []
+}};
+{fn_code}
+const target = findAppearanceMountTarget();
+console.log(JSON.stringify({{ mode: target && target.mode, beforeId: target && target.before && target.before.id }}));
+"""
+        proc = subprocess.run(["node", "-e", runner], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout.strip())
+        self.assertEqual(data["mode"], "titlebar")
+        self.assertEqual(data["beforeId"], "more")
+
 
 if __name__ == "__main__":
     unittest.main()

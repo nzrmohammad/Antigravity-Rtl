@@ -54,6 +54,55 @@ def main():
     verbose = any(x in sys.argv for x in ["--verbose", "-v"])
     setup_logging(verbose)
 
+    # Validate CLI arguments to prevent unknown flags from silently applying the patch
+    known_flags_no_val = {
+        "-a", "--apply",
+        "-r", "--restore",
+        "-d", "--diagnostics", "--diag",
+        "--dry-run",
+        "-v", "--verbose",
+        "-s", "--shortcuts", "--install-shortcuts",
+        "--disable-proxy",
+        "--proxy-menu",
+        "-y", "--silent", "--yes",
+        "--check-only",
+        "--wait-for-update",
+        "--no-kill",
+        "--kill",
+        "--launch",
+        "-h", "--help",
+        "1", "2", "3", "4", "5",
+    }
+    known_flags_opt_val = {"--proxy", "--enable-proxy", "--test-proxy"}
+    known_flags_req_val = {"-p", "--path"}
+
+    i = 1
+    unknown_args = []
+    while i < len(sys.argv):
+        arg = sys.argv[i]
+        if arg in known_flags_req_val:
+            if i + 1 >= len(sys.argv) or sys.argv[i + 1].startswith("-"):
+                print(f"[-] Error: Option '{arg}' requires a directory path argument.")
+                sys.exit(2)
+            i += 2
+            continue
+        if arg in known_flags_opt_val:
+            if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if arg in known_flags_no_val:
+            i += 1
+            continue
+        unknown_args.append(arg)
+        i += 1
+
+    if unknown_args:
+        print(f"[-] Error: Unknown argument(s): {' '.join(unknown_args)}")
+        print("    Run with --help to see supported options.")
+        sys.exit(2)
+
     # Help flag
     if any(x in sys.argv for x in ["--help", "-h"]):
         TerminalUI.print_banner()

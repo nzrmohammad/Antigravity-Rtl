@@ -19,6 +19,20 @@ class AutoShieldManager:
     Manages persistent patch files, launcher shortcuts, and automatic update re-patching.
     """
 
+    @staticmethod
+    def _ps_escape_single_quoted(value: str) -> str:
+        """Escapes single quotes for safe interpolation into PowerShell single-quoted strings."""
+        return value.replace("'", "''")
+
+    @staticmethod
+    def _has_antigravity_installer(tasklist_output: str) -> bool:
+        """Checks tasklist output for an Antigravity-specific installer/updater process."""
+        for line in tasklist_output.splitlines():
+            low = line.lower()
+            if "antigravity" in low and ("setup" in low or "installer" in low or "updater" in low):
+                return True
+        return False
+
     @classmethod
     def setup_shortcuts(cls, target_dir: str, launcher_path: str):
         """Redirects desktop and Start Menu shortcuts to AntigravityLauncher.exe."""
@@ -37,6 +51,9 @@ class AutoShieldManager:
             target_exe = launcher_path
 
         icon_source = os.path.join(target_dir, "Antigravity.exe")
+        ps_target_exe = cls._ps_escape_single_quoted(target_exe)
+        ps_icon_source = cls._ps_escape_single_quoted(icon_source)
+        ps_target_dir = cls._ps_escape_single_quoted(target_dir)
         ps_code = f"""
         $wsh = New-Object -ComObject WScript.Shell
         $paths = @(
@@ -49,9 +66,9 @@ class AutoShieldManager:
         foreach ($p in $paths) {{
             if (Test-Path $p) {{
                 $sc = $wsh.CreateShortcut($p)
-                $sc.TargetPath = '{target_exe}'
-                $sc.IconLocation = '{icon_source},0'
-                $sc.WorkingDirectory = '{target_dir}'
+                $sc.TargetPath = '{ps_target_exe}'
+                $sc.IconLocation = '{ps_icon_source},0'
+                $sc.WorkingDirectory = '{ps_target_dir}'
                 $sc.Save()
                 $found = $true
             }}
@@ -59,9 +76,9 @@ class AutoShieldManager:
         if (-not $found) {{
             $desktopP = [System.IO.Path]::Combine([System.Environment]::GetFolderPath('Desktop'), 'Antigravity.lnk')
             $sc = $wsh.CreateShortcut($desktopP)
-            $sc.TargetPath = '{target_exe}'
-            $sc.IconLocation = '{icon_source},0'
-            $sc.WorkingDirectory = '{target_dir}'
+            $sc.TargetPath = '{ps_target_exe}'
+            $sc.IconLocation = '{ps_icon_source},0'
+            $sc.WorkingDirectory = '{ps_target_dir}'
             $sc.Save()
         }}
         """
@@ -81,6 +98,8 @@ class AutoShieldManager:
             return
 
         real_exe = os.path.join(target_dir, "Antigravity.exe")
+        ps_real_exe = cls._ps_escape_single_quoted(real_exe)
+        ps_target_dir = cls._ps_escape_single_quoted(target_dir)
         ps_code = f"""
         $wsh = New-Object -ComObject WScript.Shell
         $paths = @(
@@ -92,9 +111,9 @@ class AutoShieldManager:
         foreach ($p in $paths) {{
             if (Test-Path $p) {{
                 $sc = $wsh.CreateShortcut($p)
-                $sc.TargetPath = '{real_exe}'
-                $sc.IconLocation = '{real_exe},0'
-                $sc.WorkingDirectory = '{target_dir}'
+                $sc.TargetPath = '{ps_real_exe}'
+                $sc.IconLocation = '{ps_real_exe},0'
+                $sc.WorkingDirectory = '{ps_target_dir}'
                 $sc.Save()
             }}
         }}
@@ -137,10 +156,15 @@ class AutoShieldManager:
                 for src_f, fname in files_to_copy:
                     if os.path.isfile(src_f):
                         shutil.copy2(src_f, os.path.join(tdir, fname))
-                # Copy entire package directory
+                # Copy entire package directory (excluding Python bytecode caches)
                 dest_pkg = os.path.join(tdir, "antigravity_rtl")
                 if os.path.isdir(pkg_dir):
-                    shutil.copytree(pkg_dir, dest_pkg, dirs_exist_ok=True)
+                    shutil.copytree(
+                        pkg_dir,
+                        dest_pkg,
+                        dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                    )
             except Exception as e:
                 logger.debug("Failed deploying to %s: %s", tdir, e)
 
@@ -156,23 +180,24 @@ class AutoShieldManager:
         """Watches for background updater execution and reapplies patch once update finishes."""
         asar_path = patcher_instance.asar_path
         init_mtime = os.path.getmtime(asar_path) if os.path.isfile(asar_path) else 0
+        init_size = os.path.getsize(asar_path) if os.path.isfile(asar_path) else 0
 
         for _ in range(45):
             time.sleep(2)
             try:
+                if os.path.isfile(asar_path):
+                    curr_mtime = os.path.getmtime(asar_path)
+                    curr_size = os.path.getsize(asar_path)
+                    if curr_mtime != init_mtime or curr_size != init_size:
+                        break
                 res = subprocess.run(['tasklist'], capture_output=True, text=True)
-                out = res.stdout.lower()
-                if 'installer.exe' in out or 'setup.exe' in out:
+                if cls._has_antigravity_installer(res.stdout):
                     for _ in range(60):
                         time.sleep(2)
                         res2 = subprocess.run(['tasklist'], capture_output=True, text=True)
-                        if 'installer.exe' not in res2.stdout.lower() and 'setup.exe' not in res2.stdout.lower():
+                        if not cls._has_antigravity_installer(res2.stdout):
                             break
                     break
-                if os.path.isfile(asar_path):
-                    curr_mtime = os.path.getmtime(asar_path)
-                    if curr_mtime != init_mtime:
-                        break
             except Exception as e:
                 logger.debug("Error while polling updater tasks: %s", e)
 
@@ -226,6 +251,17 @@ class AutoShieldManager:
                     if (pop) pop.remove();
                     const style = document.getElementById('antigravity-chat-rtl-style');
                     if (style) style.remove();
+                    if (window.__ag_appearance_interval__) {
+                        clearInterval(window.__ag_appearance_interval__);
+                        window.__ag_appearance_interval__ = null;
+                    }
+                    if (window.__ag_rtl_observer__) {
+                        try { window.__ag_rtl_observer__.disconnect(); } catch(e) {}
+                    }
+                    if (document.body) {
+                        document.body.classList.remove('ag-text-justify');
+                        document.body.classList.add('ag-rtl-disabled');
+                    }
                     document.documentElement.classList.remove('ag-rtl-enabled');
                     document.documentElement.classList.add('ag-rtl-disabled');
                     document.querySelectorAll('[dir="rtl"]').forEach(el => el.removeAttribute('dir'));

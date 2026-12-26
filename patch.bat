@@ -1,7 +1,6 @@
 @echo off
 setlocal
 chcp 65001 >nul
-cd /d "%~dp0"
 title Antigravity Smart RTL Patcher
 
 :: Locate patcher scripts (support both root and src\ folder)

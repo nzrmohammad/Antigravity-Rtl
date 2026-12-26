@@ -93,7 +93,7 @@ class TestOOPArchitecture(unittest.TestCase):
             res_dir = os.path.join(tmp_dir, "resources")
             os.makedirs(res_dir)
             asar_path = os.path.join(res_dir, "app.asar")
-            build_synthetic_asar(asar_path, version="2.29.0", is_patched=False)
+            build_synthetic_asar(asar_path, version="2.43.1", is_patched=False)
 
             patcher = AntigravityPatcher(tmp_dir)
 
@@ -111,12 +111,58 @@ class TestOOPArchitecture(unittest.TestCase):
             self.assertTrue(is_p)
             self.assertTrue(os.path.isfile(patcher.backup_path))
 
+            patched_arch = AsarArchive(asar_path)
+            for hooked_file in (
+                "dist/updater.js",
+                "node_modules/electron-updater/out/NsisUpdater.js",
+                "node_modules/electron-updater/out/BaseUpdater.js",
+            ):
+                self.assertIn(
+                    "__ANTIGRAVITY_UPDATE_HOOK__",
+                    patched_arch.extract_file(hooked_file) or "",
+                    f"Missing update hook in {hooked_file}",
+                )
+
             # 3. Test factory restore
             ok_restore = patcher.restore(kill=False)
             self.assertTrue(ok_restore)
 
             is_p_after, _ = patcher.get_status()
             self.assertFalse(is_p_after)
+
+    def test_cli_rejects_unknown_flag(self):
+        import subprocess
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.path.join(os.path.dirname(os.path.dirname(__file__)), "src")
+        proc = subprocess.run(
+            [sys.executable, "-m", "antigravity_rtl", "--definitely-invalid-flag"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("Unknown argument", proc.stdout + proc.stderr)
+
+    def test_process_posix_kill_avoids_full_cmdline_match(self):
+        process_py = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "src", "antigravity_rtl", "core", "process.py",
+        )
+        with open(process_py, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("'-f'", src)
+        self.assertIn("'-x'", src)
+
+    def test_shield_ps_escape_and_installer_detection(self):
+        from antigravity_rtl.core.shield import AutoShieldManager
+
+        self.assertEqual(
+            AutoShieldManager._ps_escape_single_quoted(r"C:\Users\O'Brien\Antigravity"),
+            r"C:\Users\O''Brien\Antigravity",
+        )
+        self.assertFalse(AutoShieldManager._has_antigravity_installer("OtherAppSetup.exe   1234 Console"))
+        self.assertFalse(AutoShieldManager._has_antigravity_installer("Antigravity.exe     5678 Console"))
+        self.assertTrue(AutoShieldManager._has_antigravity_installer("AntigravitySetup.exe 9999 Console"))
 
 
 if __name__ == "__main__":

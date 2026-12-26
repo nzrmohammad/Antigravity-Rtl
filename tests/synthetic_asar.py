@@ -15,7 +15,7 @@ from antigravity_rtl.core.asar import sha256_blocks
 def build_synthetic_asar(
     output_path: str,
     files: Optional[Dict[str, Union[str, bytes]]] = None,
-    version: str = "2.29.0",
+    version: str = "2.43.1",
     is_patched: bool = False
 ) -> str:
     """
@@ -29,9 +29,9 @@ def build_synthetic_asar(
         files = {
             "package.json": json.dumps({"name": "antigravity", "version": version}),
             "dist/preload.js": preload_content,
-            "dist/updater.js": "class Updater { quitAndInstall() { return true; } }",
-            "node_modules/electron-updater/out/NsisUpdater.js": "class NsisUpdater { quitAndInstall(isSilent, isForce) { return true; } }",
-            "node_modules/electron-updater/out/BaseUpdater.js": "class BaseUpdater { install(isSilent, isForce) { return true; } }"
+            "dist/updater.js": "async function quitAndInstall(isSilent = false) { return true; }",
+            "node_modules/electron-updater/out/NsisUpdater.js": "class NsisUpdater { doInstall(options) { return true; } }",
+            "node_modules/electron-updater/out/BaseUpdater.js": "class BaseUpdater { install(isSilent = false, isForceRunAfter = false) { return true; } }"
         }
 
     header = {"files": {}}

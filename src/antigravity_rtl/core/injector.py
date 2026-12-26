@@ -7,6 +7,7 @@ Generates client-side preload scripts, appearance menus, smart direction engine,
 
 from typing import Optional
 from ..assets import get_effective_css
+from ..constants import PROXY_VERSION_DLL_SHA256
 
 
 class CodeInjector:
@@ -30,13 +31,15 @@ try {{
 
     function applyRTL() {{
         try {{
-            if (typeof electron_1 !== 'undefined' && electron_1.webFrame && electron_1.webFrame.insertCSS) {{
-                electron_1.webFrame.insertCSS(rtlCSS);
+            if (window.__ag_rtl_css_key__ && typeof electron_1 !== 'undefined' && electron_1.webFrame && electron_1.webFrame.removeInsertedCSS) {{
+                electron_1.webFrame.removeInsertedCSS(window.__ag_rtl_css_key__);
+                window.__ag_rtl_css_key__ = null;
             }}
         }} catch(e) {{}}
 
         function injectTag() {{
-            if (!document.head) {{
+            const parent = document.head || document.documentElement;
+            if (!parent) {{
                 setTimeout(injectTag, 20);
                 return;
             }}
@@ -44,19 +47,52 @@ try {{
             if (!s) {{
                 s = document.createElement('style');
                 s.id = 'antigravity-chat-rtl-style';
-                document.head.appendChild(s);
+                parent.appendChild(s);
             }}
             s.textContent = rtlCSS;
         }}
 
-        if (document.readyState === 'loading') {{
-            document.addEventListener('DOMContentLoaded', injectTag);
+        if (document.readyState === 'loading' && !document.head && !document.documentElement) {{
+            document.addEventListener('DOMContentLoaded', injectTag, {{ once: true }});
         }} else {{
             injectTag();
         }}
     }}
 
     applyRTL();
+
+    if (window.__ag_rtl_initialized__) {{
+        if (typeof window.__ag_rtl_apply__ === 'function') {{
+            window.__ag_rtl_apply__();
+        }}
+        return;
+    }}
+    window.__ag_rtl_initialized__ = true;
+
+    function escapeHtmlAttr(val) {{
+        return String(val == null ? '' : val)
+            .replace(/&/g, '&amp;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+    }}
+
+    function deepMerge(base, override) {{
+        const out = Object.assign({{}}, base);
+        if (!override || typeof override !== 'object' || Array.isArray(override)) return out;
+        Object.keys(override).forEach((k) => {{
+            const srcVal = override[k];
+            const baseVal = base ? base[k] : undefined;
+            if (srcVal && typeof srcVal === 'object' && !Array.isArray(srcVal) &&
+                baseVal && typeof baseVal === 'object' && !Array.isArray(baseVal)) {{
+                out[k] = deepMerge(baseVal, srcVal);
+            }} else {{
+                out[k] = srcVal;
+            }}
+        }});
+        return out;
+    }}
 
     // --- Settings & Appearance Subsystem ---
     const STORAGE_KEY = 'antigravity_appearance_settings';
@@ -113,16 +149,40 @@ try {{
         }} catch(e) {{}}
     }}
 
+    const EXPECTED_PROXY_DLL_SHA256 = '{PROXY_VERSION_DLL_SHA256}';
     let nodeNet = null;
     let nodeFs = null;
     let nodePath = null;
+    let nodeCrypto = null;
     try {{
         if (typeof require === 'function') {{
             nodeNet = require('net');
             nodeFs = require('fs');
             nodePath = require('path');
+            nodeCrypto = require('crypto');
         }}
     }} catch(e) {{}}
+
+    let proxyBackupCreated = false;
+
+    function verifyDllSha256(filePath) {{
+        try {{
+            if (!nodeFs || !nodeCrypto || !nodeFs.existsSync(filePath)) return false;
+            const buf = nodeFs.readFileSync(filePath);
+            const digest = nodeCrypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+            return digest === EXPECTED_PROXY_DLL_SHA256.toLowerCase();
+        }} catch(e) {{
+            return false;
+        }}
+    }}
+
+    function backupProxyConfigOnce(cfgPath) {{
+        if (proxyBackupCreated || !nodeFs || !nodeFs.existsSync(cfgPath)) return;
+        try {{
+            nodeFs.copyFileSync(cfgPath, cfgPath + '.bak');
+            proxyBackupCreated = true;
+        }} catch(eBak) {{}}
+    }}
 
     function getAppInstallDir() {{
         try {{
@@ -148,7 +208,7 @@ try {{
                     ];
                     for (const cand of candidateSources) {{
                         try {{
-                            if (nodeFs.existsSync(cand)) {{
+                            if (nodeFs.existsSync(cand) && verifyDllSha256(cand)) {{
                                 nodeFs.copyFileSync(cand, dllPath);
                                 break;
                             }}
@@ -204,17 +264,19 @@ try {{
                         const raw = nodeFs.readFileSync(cfgPath, 'utf-8');
                         const existing = JSON.parse(raw);
                         if (existing && typeof existing === 'object') {{
-                            try {{ nodeFs.copyFileSync(cfgPath, cfgPath + '.bak'); }} catch(eBak) {{}}
-                            cfg = Object.assign(cfg, existing);
+                            backupProxyConfigOnce(cfgPath);
+                            cfg = deepMerge(cfg, existing);
                         }}
                     }} catch(ex) {{}}
                 }}
 
                 cfg.child_injection = true;
-                if (!cfg.updates) cfg.updates = {{}};
+                if (!cfg.updates || typeof cfg.updates !== 'object') cfg.updates = {{}};
                 cfg.updates.enabled = false;
                 cfg.updates.allow_insecure_mirrors = false;
                 cfg.updates.mirrors = [];
+                if (!cfg.ui || typeof cfg.ui !== 'object') cfg.ui = {{}};
+                if (!cfg.ui.load_notify) cfg.ui.load_notify = 'none';
                 cfg.proxy = {{
                     "type": (s.proxyType || 'socks5').toLowerCase().trim(),
                     "host": (s.proxyHost || '127.0.0.1').trim(),
@@ -224,7 +286,7 @@ try {{
             }} else {{
                 if (nodeFs.existsSync(cfgPath)) {{
                     try {{
-                        try {{ nodeFs.copyFileSync(cfgPath, cfgPath + '.bak'); }} catch(eBak) {{}}
+                        backupProxyConfigOnce(cfgPath);
                         const raw = nodeFs.readFileSync(cfgPath, 'utf-8');
                         const data = JSON.parse(raw);
                         data.child_injection = false;
@@ -275,6 +337,8 @@ try {{
                     if (ptype === 'socks5') {{
                         if (chunk.length >= 2 && chunk[0] === 0x05 && chunk[1] === 0x00) {{
                             resolve({{ ok: true, latency: latency, msg: `SOCKS5 active & verified (${{latency}}ms)` }});
+                        }} else if (chunk.length >= 2 && chunk[0] === 0x05 && chunk[1] === 0xFF) {{
+                            resolve({{ ok: false, latency: latency, msg: 'SOCKS5 rejected authentication methods' }});
                         }} else if (chunk.length >= 2 && chunk[0] === 0x05) {{
                             resolve({{ ok: true, latency: latency, msg: `SOCKS5 active (${{latency}}ms)` }});
                         }} else {{
@@ -408,9 +472,14 @@ try {{
         return bundled.includes(fontName);
     }}
 
+    const fontAvailabilityCache = new Map();
+
     function isFontAvailable(fontName) {{
         if (!fontName) return false;
         if (isFontBundled(fontName)) return true;
+        if (fontAvailabilityCache.has(fontName)) {{
+            return fontAvailabilityCache.get(fontName);
+        }}
 
         const candidates = [fontName];
         if (fontName === 'IRANSans') candidates.push('IRANSansX', 'IRAN Sans', 'IranSans');
@@ -438,9 +507,11 @@ try {{
                 const testSans = ctx.measureText(testStr).width;
 
                 if ((testMono !== baseMono) || (testSans !== baseSans)) {{
+                    fontAvailabilityCache.set(fontName, true);
                     return true;
                 }}
             }}
+            fontAvailabilityCache.set(fontName, false);
             return false;
         }} catch(e) {{
             return false;
@@ -591,6 +662,41 @@ try {{
         if (!el || el.nodeType !== 1) return;
         if (document.body && document.body.classList.contains('ag-rtl-disabled')) return;
         if (isInsideTechnicalContainer(el)) return;
+
+        const tag = el.tagName;
+        const testId = el.getAttribute ? el.getAttribute('data-testid') : null;
+        const clsList = el.classList;
+        const maybeEligible = (
+            tag === 'P' || tag === 'LI' || tag === 'UL' || tag === 'OL' ||
+            tag === 'BLOCKQUOTE' || tag === 'TABLE' || tag === 'INPUT' || tag === 'TEXTAREA' ||
+            (tag.length === 2 && tag[0] === 'H' && tag[1] >= '1' && tag[1] <= '6') ||
+            el.getAttribute('contenteditable') === 'true' ||
+            testId === 'conversation-row-sidebar' ||
+            testId === 'user-message-content' ||
+            testId === 'user-message-bubble' ||
+            testId === 'user-input-step' ||
+            testId === 'chat-message' ||
+            (clsList && (
+                clsList.contains('agy-user-bubble') ||
+                clsList.contains('whitespace-pre-wrap') ||
+                clsList.contains('agy-user-bubble-frame') ||
+                clsList.contains('artifact-card') ||
+                clsList.contains('line-clamp-3') ||
+                clsList.contains('text-secondary-foreground') ||
+                clsList.contains('truncate')
+            )) ||
+            (typeof el.className === 'string' && (
+                el.className.includes('chat-message') ||
+                el.className.includes('prose') ||
+                el.className.includes('leading-relaxed')
+            )) ||
+            (el.closest && (
+                el.closest('[data-testid="conversation-row-sidebar"]') ||
+                el.closest('[data-testid="agent-input-box"]') ||
+                el.closest('.surface-composer')
+            ))
+        );
+        if (!maybeEligible) return;
 
         const currentText = el.textContent || '';
         if (el.__ag_last_text === currentText && el.hasAttribute('dir')) return;
@@ -774,29 +880,133 @@ try {{
             }}
         }} catch(e) {{}}
     }}
-    // --- Menubar Button & Settings Popover ---
+    // --- Menubar / Titlebar Button & Settings Popover ---
     let popoverInstance = null;
 
-    function initAppearanceMenu() {{
-        const bar = document.querySelector('[data-testid="title-menu-bar"]');
-        if (!bar) return;
-
-        let container = document.getElementById('ag-appearance-menu-container');
-        if (!container) {{
-            container = document.createElement('div');
-            container.id = 'ag-appearance-menu-container';
-            container.className = 'relative';
-            container.style.appRegion = 'no-drag';
-            bar.appendChild(container);
+    function findAppearanceMountTarget() {{
+        // 1. Legacy menu bar (Antigravity <= v2.29)
+        const menuBar = document.querySelector('[data-testid="title-menu-bar"]');
+        if (menuBar) {{
+            return {{ mode: 'menubar', parent: menuBar, before: null }};
         }}
 
-        let btn = document.getElementById('ag-appearance-menu-btn');
-        if (btn) return;
+        // 2. Known right-side titlebar more-actions anchor
+        const moreBtn = document.querySelector('button[data-testid="titlebar-more-actions"]');
+        if (moreBtn && moreBtn.parentElement) {{
+            return {{ mode: 'titlebar', parent: moreBtn.parentElement, before: moreBtn }};
+        }}
 
-        btn = document.createElement('button');
+        // 3. Known pane titlebar toolbar
+        const paneToolbar = document.querySelector('[data-testid="pane-titlebar-toolbar"]');
+        if (paneToolbar) {{
+            return {{ mode: 'toolbar', parent: paneToolbar, before: paneToolbar.firstChild || null }};
+        }}
+
+        // 4. Structural fallback for frameless headers (Antigravity v2.43+):
+        // Find the leftmost non-window-control button in the top-right header cluster.
+        const winCtrlRe = /minimize|maximize|unmaximize|restore|close/i;
+        const buttons = document.querySelectorAll('button');
+        let bestBtn = null;
+        let bestLeft = Infinity;
+        const minLeft = Math.max(window.innerWidth * 0.5, 420);
+        for (let i = 0; i < buttons.length; i++) {{
+            const b = buttons[i];
+            if (!b || b.id === 'ag-appearance-menu-btn') continue;
+            if (b.closest && (b.closest('#ag-appearance-popover') || b.closest('#ag-appearance-menu-container'))) continue;
+            const rect = b.getBoundingClientRect ? b.getBoundingClientRect() : null;
+            if (!rect || rect.width < 12 || rect.height < 12 || rect.height > 48) continue;
+            if (rect.top < 0 || rect.top > 40) continue;
+            if (rect.left < minLeft) continue;
+            const label = (b.getAttribute('aria-label') || b.getAttribute('title') || '');
+            if (winCtrlRe.test(label)) continue;
+            if (rect.left < bestLeft) {{
+                bestLeft = rect.left;
+                bestBtn = b;
+            }}
+        }}
+        if (bestBtn && bestBtn.parentElement) {{
+            return {{ mode: 'titlebar', parent: bestBtn.parentElement, before: bestBtn }};
+        }}
+
+        return null;
+    }}
+
+    function initAppearanceMenu() {{
+        if (!window.__ag_appearance_start_ts__) {{
+            window.__ag_appearance_start_ts__ = Date.now();
+        }}
+
+        const existingContainer = document.getElementById('ag-appearance-menu-container');
+        const existingBtn = document.getElementById('ag-appearance-menu-btn');
+        const existingMode = existingContainer ? existingContainer.getAttribute('data-ag-mount') : null;
+
+        let target = findAppearanceMountTarget();
+        if (existingBtn && existingContainer) {{
+            // If mounted as floating fallback and a real header target is now available, promote it
+            if (existingMode === 'floating' && target) {{
+                if (popoverInstance) {{
+                    popoverInstance.remove();
+                    popoverInstance = null;
+                }}
+                existingContainer.remove();
+            }} else {{
+                return;
+            }}
+        }}
+
+        if (!target) {{
+            // Give the SPA ~2.5s to render the top header before falling back to a floating pill
+            if ((Date.now() - window.__ag_appearance_start_ts__) < 2500 || !document.body) {{
+                return;
+            }}
+            target = {{ mode: 'floating', parent: document.body, before: null }};
+        }}
+
+        const container = document.createElement('div');
+        container.id = 'ag-appearance-menu-container';
+        container.className = 'relative';
+        container.setAttribute('data-ag-mount', target.mode);
+        container.style.appRegion = 'no-drag';
+        container.style.webkitAppRegion = 'no-drag';
+        container.style.display = 'inline-flex';
+        container.style.alignItems = 'center';
+        container.style.flexShrink = '0';
+
+        const btn = document.createElement('button');
         btn.id = 'ag-appearance-menu-btn';
+        btn.type = 'button';
         btn.className = 'agy-button agy-button-sm inline-flex items-center font-medium transition-colors select-none outline-none cursor-pointer justify-center disabled:opacity-50 bg-transparent text-muted-foreground hover:text-foreground hover:bg-secondary focus-visible:text-foreground focus-visible:bg-secondary h-7 text-sm rounded-md gap-1.5 px-2.5';
-        btn.setAttribute('data-testid', 'title-menu-bar-item');
+        btn.style.appRegion = 'no-drag';
+        btn.style.webkitAppRegion = 'no-drag';
+        btn.style.flexShrink = '0';
+        btn.style.whiteSpace = 'nowrap';
+        if (target.mode === 'menubar') {{
+            btn.setAttribute('data-testid', 'title-menu-bar-item');
+        }} else if (target.mode === 'titlebar' || target.mode === 'toolbar') {{
+            container.style.marginRight = '6px';
+            btn.style.fontSize = '12px';
+            btn.style.height = '26px';
+            btn.style.padding = '0 8px';
+            btn.style.borderRadius = '6px';
+            btn.style.border = '1px solid rgba(255, 255, 255, 0.08)';
+            btn.style.background = 'rgba(255, 255, 255, 0.04)';
+            btn.style.color = '#d4d4d8';
+        }} else {{
+            container.style.position = 'fixed';
+            container.style.bottom = '14px';
+            container.style.right = '16px';
+            container.style.zIndex = '999998';
+            btn.style.fontSize = '12px';
+            btn.style.height = '30px';
+            btn.style.padding = '0 10px';
+            btn.style.borderRadius = '999px';
+            btn.style.border = '1px solid rgba(255, 255, 255, 0.16)';
+            btn.style.background = 'rgba(24, 24, 27, 0.92)';
+            btn.style.backdropFilter = 'blur(14px)';
+            btn.style.webkitBackdropFilter = 'blur(14px)';
+            btn.style.color = '#f4f4f5';
+            btn.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.45)';
+        }}
         btn.title = 'Appearance & Smart RTL Settings';
         btn.innerHTML = `
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="opacity:0.9; color:#60a5fa;">
@@ -806,12 +1016,46 @@ try {{
             <span>Appearance</span>
         `;
         container.appendChild(btn);
-        if (window.__ag_appearance_interval__) {{
+        if (target.before) {{
+            target.parent.insertBefore(container, target.before);
+        }} else {{
+            target.parent.appendChild(container);
+        }}
+        if (target.mode !== 'floating' && window.__ag_appearance_interval__) {{
             clearInterval(window.__ag_appearance_interval__);
             window.__ag_appearance_interval__ = null;
         }}
 
+        let activeDocClickHandler = null;
+        let proxyWriteTimer = null;
+        let testResetTimer = null;
+
+        function flushProxyWrite() {{
+            if (proxyWriteTimer) {{
+                clearTimeout(proxyWriteTimer);
+                proxyWriteTimer = null;
+                syncProxyConfigToFile(currentSettings);
+            }}
+        }}
+
+        function scheduleProxyWrite() {{
+            if (proxyWriteTimer) clearTimeout(proxyWriteTimer);
+            proxyWriteTimer = setTimeout(() => {{
+                proxyWriteTimer = null;
+                syncProxyConfigToFile(currentSettings);
+            }}, 400);
+        }}
+
         function closePopover() {{
+            flushProxyWrite();
+            if (testResetTimer) {{
+                clearTimeout(testResetTimer);
+                testResetTimer = null;
+            }}
+            if (activeDocClickHandler) {{
+                document.removeEventListener('click', activeDocClickHandler);
+                activeDocClickHandler = null;
+            }}
             if (popoverInstance) {{
                 popoverInstance.remove();
                 popoverInstance = null;
@@ -829,15 +1073,19 @@ try {{
 
             btn.classList.add('bg-secondary', 'text-foreground');
             const rect = btn.getBoundingClientRect();
+            const openAbove = rect.top > (window.innerHeight / 2);
+            const popLeft = Math.max(10, Math.min(rect.left, window.innerWidth - 365));
+            const verticalStyle = openAbove
+                ? `bottom: ${{Math.max(10, window.innerHeight - rect.top + 8)}}px; top: auto; max-height: calc(${{Math.max(120, rect.top - 16)}}px);`
+                : `top: ${{rect.bottom + 6}}px; max-height: calc(100vh - ${{rect.bottom + 16}}px);`;
 
             popoverInstance = document.createElement('div');
             popoverInstance.id = 'ag-appearance-popover';
             popoverInstance.style.cssText = `
                 position: fixed;
-                top: ${{rect.bottom + 6}}px;
-                left: ${{Math.min(rect.left, window.innerWidth - 365)}}px;
+                ${{verticalStyle}}
+                left: ${{popLeft}}px;
                 width: 350px;
-                max-height: calc(100vh - ${{rect.bottom + 16}}px);
                 overflow-y: auto;
                 box-sizing: border-box;
                 background: rgba(22, 22, 26, 0.96);
@@ -935,7 +1183,7 @@ try {{
                         <div style="display: flex; gap: 8px; align-items: flex-end; margin-bottom: 9px;">
                             <div style="flex: 1.3;">
                                 <label style="font-size: 11px; font-weight: 500; color: #a1a1aa; display: block; margin-bottom: 3px;">Host:</label>
-                                <input type="text" id="ag-proxy-host-input" value="${{currentSettings.proxyHost || '127.0.0.1'}}" style="width: 100%; background: #27272a; color: #fff; border: 1px solid rgba(255,255,255,0.16); border-radius: 6px; padding: 5px 8px; font-size: 12px; outline: none; box-sizing: border-box; font-family: monospace;">
+                                <input type="text" id="ag-proxy-host-input" value="${{escapeHtmlAttr(currentSettings.proxyHost || '127.0.0.1')}}" style="width: 100%; background: #27272a; color: #fff; border: 1px solid rgba(255,255,255,0.16); border-radius: 6px; padding: 5px 8px; font-size: 12px; outline: none; box-sizing: border-box; font-family: monospace;">
                             </div>
                             <div style="flex: 1;">
                                 <label style="font-size: 11px; font-weight: 500; color: #a1a1aa; display: block; margin-bottom: 3px;">Port:</label>
@@ -990,7 +1238,7 @@ try {{
                         <option value="Custom" ${{currentSettings.fontFamily === 'Custom' ? 'selected' : ''}}>Custom Font...</option>
                     </select>
                     <div id="ag-custom-font-container" style="display: ${{currentSettings.fontFamily === 'Custom' ? 'block' : 'none'}}; margin-top: 7px;">
-                        <input type="text" id="ag-custom-font-input" placeholder="Font name (e.g. IRANSansX, Dana, B Titr)" value="${{currentSettings.customFont || ''}}" style="width: 100%; background: #1f1f23; color: #fff; border: 1px solid rgba(59,130,246,0.5); border-radius: 8px; padding: 7px 10px; font-size: 12.5px; outline: none; box-sizing: border-box;">
+                        <input type="text" id="ag-custom-font-input" placeholder="Font name (e.g. IRANSansX, Dana, B Titr)" value="${{escapeHtmlAttr(currentSettings.customFont || '')}}" style="width: 100%; background: #1f1f23; color: #fff; border: 1px solid rgba(59,130,246,0.5); border-radius: 8px; padding: 7px 10px; font-size: 12.5px; outline: none; box-sizing: border-box;">
                     </div>
                 </div>
 
@@ -1009,7 +1257,7 @@ try {{
                         <option value="Custom" ${{currentSettings.codeFont === 'Custom' ? 'selected' : ''}}>Custom Monospace...</option>
                     </select>
                     <div id="ag-custom-code-font-container" style="display: ${{currentSettings.codeFont === 'Custom' ? 'block' : 'none'}}; margin-top: 7px;">
-                        <input type="text" id="ag-custom-code-font-input" placeholder="Monospace font name (e.g. Hack, Source Code Pro)" value="${{currentSettings.customCodeFont || ''}}" style="width: 100%; background: #1f1f23; color: #fff; border: 1px solid rgba(59,130,246,0.5); border-radius: 8px; padding: 7px 10px; font-size: 12.5px; outline: none; box-sizing: border-box;">
+                        <input type="text" id="ag-custom-code-font-input" placeholder="Monospace font name (e.g. Hack, Source Code Pro)" value="${{escapeHtmlAttr(currentSettings.customCodeFont || '')}}" style="width: 100%; background: #1f1f23; color: #fff; border: 1px solid rgba(59,130,246,0.5); border-radius: 8px; padding: 7px 10px; font-size: 12.5px; outline: none; box-sizing: border-box;">
                     </div>
                 </div>
 
@@ -1150,7 +1398,7 @@ try {{
                 hostInput.oninput = () => {{
                     currentSettings.proxyHost = hostInput.value.trim();
                     saveSettings(currentSettings);
-                    syncProxyConfigToFile(currentSettings);
+                    scheduleProxyWrite();
                 }};
             }}
 
@@ -1158,11 +1406,10 @@ try {{
                 portInput.oninput = () => {{
                     currentSettings.proxyPort = parseInt(portInput.value) || 10808;
                     saveSettings(currentSettings);
-                    syncProxyConfigToFile(currentSettings);
+                    scheduleProxyWrite();
                 }};
             }}
 
-            let testResetTimer = null;
             async function runConnectionTest() {{
                 if (!testBtn || !testResult || !testMsg) return;
                 const h = (hostInput ? hostInput.value : currentSettings.proxyHost) || '127.0.0.1';
@@ -1428,26 +1675,32 @@ try {{
             }});
             popoverInstance.querySelector('#ag-close-popover').onclick = closePopover;
             popoverInstance.querySelector('#ag-reset-defaults').onclick = () => {{
-                currentSettings = Object.assign({{}}, DEFAULT_SETTINGS);
+                const preservedProxy = {{
+                    proxyEnabled: currentSettings.proxyEnabled,
+                    proxyType: currentSettings.proxyType,
+                    proxyHost: currentSettings.proxyHost,
+                    proxyPort: currentSettings.proxyPort
+                }};
+                currentSettings = Object.assign({{}}, DEFAULT_SETTINGS, preservedProxy);
                 saveSettings(currentSettings);
                 applySettings(currentSettings);
-                syncProxyConfigToFile(currentSettings);
                 closePopover();
                 openPopover();
             }};
 
             setTimeout(() => {{
-                function onDocClick(e) {{
+                if (!popoverInstance) return;
+                activeDocClickHandler = function onDocClick(e) {{
                     if (!popoverInstance) {{
                         document.removeEventListener('click', onDocClick);
+                        activeDocClickHandler = null;
                         return;
                     }}
                     if (!popoverInstance.contains(e.target) && !btn.contains(e.target)) {{
                         closePopover();
-                        document.removeEventListener('click', onDocClick);
                     }}
-                }}
-                document.addEventListener('click', onDocClick);
+                }};
+                document.addEventListener('click', activeDocClickHandler);
             }}, 10);
         }}
 
@@ -1458,6 +1711,7 @@ try {{
         }};
     }}
 
+    let toastHideTimer = null;
     function showRTLToast(msg) {{
         let toast = document.getElementById('ag-rtl-toast');
         if (!toast) {{
@@ -1469,7 +1723,9 @@ try {{
         toast.textContent = msg;
         toast.style.opacity = '1';
         toast.style.transform = 'translateX(-50%) translateY(0)';
-        setTimeout(() => {{
+        if (toastHideTimer) clearTimeout(toastHideTimer);
+        toastHideTimer = setTimeout(() => {{
+            toastHideTimer = null;
             if (toast) {{
                 toast.style.opacity = '0';
                 toast.style.transform = 'translateX(-50%) translateY(6px)';
@@ -1492,7 +1748,6 @@ try {{
         if (override) override.remove();
 
         applySettings(currentSettings);
-        syncProxyConfigToFile(currentSettings);
         initAppearanceMenu();
 
         if (!document.getElementById('ag-appearance-menu-btn')) {{
@@ -1507,7 +1762,15 @@ try {{
                 }}
             }}, 500);
         }}
+
+        if (window.__ag_rtl_observer__ && document.body) {{
+            try {{
+                window.__ag_rtl_observer__.observe(document.body, {{ childList: true, subtree: true, characterData: true }});
+            }} catch(e) {{}}
+        }}
     }}
+
+    window.__ag_rtl_apply__ = initAll;
 
     if (document.readyState === 'loading') {{
         document.addEventListener('DOMContentLoaded', initAll);
@@ -1525,6 +1788,7 @@ try {{
         for (let i = 0; i < nodes.length; i++) {{
             const node = nodes[i];
             if (!node || node.nodeType !== 1) continue;
+            if (isInsideTechnicalContainer(node)) continue;
             const tag = node.tagName;
             if (tag === 'P' || tag === 'LI' || tag === 'BLOCKQUOTE' || /^H[1-6]$/.test(tag) || tag === 'TABLE' || tag === 'CODE') {{
                 applySmartDirectionToElement(node);
@@ -1558,13 +1822,17 @@ try {{
         }}
     }});
 
+    if (window.__ag_rtl_observer__) {{
+        try {{ window.__ag_rtl_observer__.disconnect(); }} catch(e) {{}}
+    }}
+    window.__ag_rtl_observer__ = observer;
+
     document.addEventListener('input', (e) => updateInputDirection(e.target), true);
-    document.addEventListener('keyup', (e) => updateInputDirection(e.target), true);
     document.addEventListener('compositionend', (e) => updateInputDirection(e.target), true);
 
     function startObserver() {{
         if (document.body) {{
-            observer.observe(document.body, {{ childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'data-testid'] }});
+            observer.observe(document.body, {{ childList: true, subtree: true, characterData: true }});
             processAllSmartRTL(document.body);
         }} else {{
             setTimeout(startObserver, 50);

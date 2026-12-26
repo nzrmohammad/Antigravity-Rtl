@@ -6,6 +6,7 @@ Coordinates ASAR inspection, backup retention, code injection, and persistent de
 """
 
 import os
+import re
 import sys
 import shutil
 from typing import Tuple, Dict, Any
@@ -109,16 +110,19 @@ class AntigravityPatcher:
         hook_body = CodeInjector.get_updater_hook()
 
         if updater_code and "/* __ANTIGRAVITY_UPDATE_HOOK__ */" not in updater_code:
-            replacements["dist/updater.js"] = updater_code.replace(
-                "quitAndInstall() {",
-                "quitAndInstall() {" + hook_body
-            )
+            updater_pattern = re.compile(r"((?:async\s+)?function\s+quitAndInstall\s*\([^)]*\)\s*\{|(?m:^[ \t]*)quitAndInstall\s*\(\s*\)\s*\{)")
+            patched_updater, count = updater_pattern.subn(lambda m: m.group(1) + hook_body, updater_code, count=1)
+            if count:
+                replacements["dist/updater.js"] = patched_updater
 
         if nsis_code and "/* __ANTIGRAVITY_UPDATE_HOOK__ */" not in nsis_code:
-            replacements["node_modules/electron-updater/out/NsisUpdater.js"] = nsis_code.replace(
-                "quitAndInstall(",
-                "quitAndInstall(isSilent = false, isForceRunAfter = false) {" + hook_body + " return super.quitAndInstall("
-            )
+            nsis_do_install = re.compile(r"(doInstall\s*\([^)]*\)\s*\{)")
+            patched_nsis, count = nsis_do_install.subn(lambda m: m.group(1) + hook_body, nsis_code, count=1)
+            if not count:
+                nsis_legacy = re.compile(r"((?m:^[ \t]*)(?:async[ \t]+)?quitAndInstall\s*\([^)]*\)\s*\{)")
+                patched_nsis, count = nsis_legacy.subn(lambda m: m.group(1) + hook_body, nsis_code, count=1)
+            if count:
+                replacements["node_modules/electron-updater/out/NsisUpdater.js"] = patched_nsis
 
         if base_code and "/* __ANTIGRAVITY_UPDATE_HOOK__ */" not in base_code:
             replacements["node_modules/electron-updater/out/BaseUpdater.js"] = base_code.replace(
@@ -149,11 +153,13 @@ class AntigravityPatcher:
             for item in stats.get("updated_files", []):
                 print(f"  [+] Updated in archive: {item['path']} ({item['size']:,} bytes)")
             try:
-                shutil.move(self.temp_asar, self.asar_path)
+                os.replace(self.temp_asar, self.asar_path)
             except Exception as e:
-                logger.debug("Direct move failed, writing stream fallback: %s", e)
+                logger.debug("Atomic replace failed, verifying temp archive before stream fallback: %s", e)
                 with open(self.temp_asar, "rb") as tf:
                     data = tf.read()
+                if len(data) < 16 or data[:4] != b"\x04\x00\x00\x00":
+                    raise ValueError("Refusing to overwrite app.asar with invalid temp archive")
                 with open(self.asar_path, "r+b") as out:
                     out.seek(0)
                     out.write(data)

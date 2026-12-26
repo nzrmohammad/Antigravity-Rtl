@@ -64,7 +64,7 @@ class ProcessManager:
                 )
             else:
                 subprocess.run(
-                    ['pkill', '-TERM', '-f', '-i', cls.PROCESS_NAME_POSIX],
+                    ['pkill', '-TERM', '-x', '-i', cls.PROCESS_NAME_POSIX],
                     capture_output=True
                 )
 
@@ -85,7 +85,7 @@ class ProcessManager:
                     )
                 else:
                     subprocess.run(
-                        ['pkill', '-9', '-f', '-i', cls.PROCESS_NAME_POSIX],
+                        ['pkill', '-9', '-x', '-i', cls.PROCESS_NAME_POSIX],
                         capture_output=True
                     )
                 time.sleep(0.5)

@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ ubuntu-latest, macos-latest, windows-latest ]
-        python-version: [ "3.10", "3.11", "3.12" ]
+        python-version: [ "3.10", "3.11", "3.12", "3.13" ]
 
     steps:
       - name: Checkout repository
@@ -26,6 +26,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
@@ -34,6 +39,11 @@ jobs:
       - name: Run Ruff Lint Check
         run: |
           ruff check .
+
+      - name: Verify JS Patcher & Client Injection Syntax
+        run: |
+          node --check src/patcher.js
+          python -c "import os, sys, tempfile, subprocess; sys.path.insert(0, 'src'); from antigravity_rtl.core.injector import CodeInjector; tf = tempfile.NamedTemporaryFile('w', suffix='.js', delete=False, encoding='utf-8'); tf.write(CodeInjector.get_client_injection('/* ci */')); p = tf.name; tf.close(); rc = subprocess.call(['node', '--check', p]); os.unlink(p); sys.exit(rc)"
 
       - name: Run Test Suite
         run: |
